@@ -272,6 +272,10 @@ class ChannelManager:
                 logger=logger,
             )
             kwargs["gateway"] = gateway
+        if cls.name == "discord":
+            kwargs["workspace"] = Path(self.config.workspace_path)
+            kwargs["disabled_skills"] = set(self.config.agents.defaults.disabled_skills)
+            kwargs["config_path"] = self._config_path
         channel = cls(section, self.bus, **kwargs)
         channel.bind_settings(self._settings_store)
         if runtime_name and runtime_name != channel.name:

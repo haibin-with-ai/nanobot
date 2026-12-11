@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import re
 import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 
 from nanobot.bus.delivery import ChannelNotReadyError
 from nanobot.bus.events import OutboundMessage
@@ -37,11 +38,34 @@ if DISCORD_AVAILABLE:
     from discord.abc import Messageable
 
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+AUDIO_EXTENSIONS = frozenset({".ogg", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".wma"})
+QUOTED_CONTEXT_LIMIT = 280
+MAX_DISCORD_COMMANDS = 100
+_DISCORD_CMD_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 MAX_MESSAGE_LEN = 2000  # Discord message character limit
 
 # Discord renders lines starting with "-# " as muted subtext so tool-call
 # breadcrumbs stay visually subordinate to normal assistant replies.
 DISCORD_SUBTEXT_PREFIX = "-# "
+
+
+def _reserved_command_names() -> set[str]:
+    """Return bare command names registered on a core CommandRouter."""
+    from nanobot.command.builtin import register_core_commands
+    from nanobot.command.router import CommandRouter
+
+    router = CommandRouter()
+    register_core_commands(router)
+    return router.registered_command_names()
+
+
+def _sanitize_skill_command_name(raw_name: str) -> str | None:
+    """Convert a skill name into a Discord-legal slash command name, or None."""
+    normalized = raw_name.strip().lower().replace("_", "-").replace(" ", "-")
+    normalized = re.sub(r"-{2,}", "-", normalized).strip("-")
+    if not _DISCORD_CMD_NAME_RE.fullmatch(normalized):
+        return None
+    return normalized
 
 
 def _tool_hint_as_subtext(content: str) -> str:
@@ -80,6 +104,16 @@ class DiscordConfig(Base):
     streaming: bool = True
     reply_to_message: bool = False
     use_proxy: bool = False
+    slash_commands: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("slashCommands", "slash_commands"),
+        serialization_alias="slashCommands",
+    )
+    transcription_provider: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("transcriptionProvider", "transcription_provider"),
+        serialization_alias="transcriptionProvider",
+    )
 
 
 if DISCORD_AVAILABLE:
@@ -110,7 +144,8 @@ if DISCORD_AVAILABLE:
             super().__init__(intents=intents, proxy=proxy, proxy_auth=proxy_auth)
             self._channel = channel
             self.tree = app_commands.CommandTree(self)
-            self._register_app_commands()
+            if channel.config.slash_commands:
+                self._register_app_commands()
 
         async def setup_hook(self) -> None:
             await self.tree.set_translator(_CommandTranslator())
@@ -118,6 +153,8 @@ if DISCORD_AVAILABLE:
         async def on_ready(self) -> None:
             self._channel._bot_user_id = str(self.user.id) if self.user else None
             self._channel.logger.info("bot connected as user {}", self._channel._bot_user_id)
+            if not self._channel.config.slash_commands:
+                return
             try:
                 synced = await self.tree.sync()
                 self._channel.logger.info("app commands synced: {}", len(synced))
@@ -145,6 +182,12 @@ if DISCORD_AVAILABLE:
             except Exception as e:
                 self._channel.logger.warning("interaction response failed: {}", e)
                 return False
+
+        async def _followup_ephemeral(self, interaction: discord.Interaction, text: str) -> None:
+            try:
+                await interaction.followup.send(text, ephemeral=True)
+            except Exception as e:
+                self._channel.logger.warning("interaction followup failed: {}", e)
 
         async def _resolve_interaction_channel(
             self,
@@ -216,13 +259,17 @@ if DISCORD_AVAILABLE:
                     metadata["thread_id"] = str(channel_id)
                     session_key = f"{self._channel.name}:{parent_channel_id}:thread:{channel_id}"
 
-            await self._channel._handle_message(
-                sender_id=sender_id,
-                chat_id=str(channel_id),
-                content=command,
-                metadata=metadata,
-                session_key=session_key,
-            )
+            try:
+                await self._channel._handle_message(
+                    sender_id=sender_id,
+                    chat_id=str(channel_id),
+                    content=command,
+                    metadata=metadata,
+                    session_key=session_key,
+                )
+            except Exception as e:
+                self._channel.logger.warning("slash command '{}' failed: {}", command, e)
+                await self._followup_ephemeral(interaction, f"Command {command} failed: {e}")
 
         def _register_app_commands(self) -> None:
             def register_simple(name: str) -> None:
@@ -230,7 +277,7 @@ if DISCORD_AVAILABLE:
                 async def command_handler(interaction: discord.Interaction) -> None:
                     await self._forward_slash_command(interaction, f"/{name}")
 
-            for name in ("new", "stop", "cancel_goal", "restart", "status"):
+            for name in ("new", "stop", "cancel_goal", "restart", "status", "dream", "dream-log"):
                 register_simple(name)
 
             @self.tree.command(name="model", description=_description("palette.model.description"))
@@ -242,6 +289,17 @@ if DISCORD_AVAILABLE:
                 preset = (preset or "").strip()
                 command_text = f"/model {preset}" if preset else "/model"
                 await self._forward_slash_command(interaction, command_text)
+
+            @model_command.autocomplete("preset")
+            async def model_preset_autocomplete(
+                interaction: discord.Interaction,
+                current: str,
+            ) -> list[app_commands.Choice[str]]:
+                names = await asyncio.to_thread(self._channel._model_preset_names)
+                needle = current.strip().lower()
+                if needle:
+                    names = [name for name in names if needle in name.lower()]
+                return [app_commands.Choice(name=name, value=name) for name in names[:25]]
 
             @self.tree.command(name="trigger", description=_description("palette.trigger.description"))
             @app_commands.describe(name=_description("native.triggerNameDescription"))
@@ -265,6 +323,8 @@ if DISCORD_AVAILABLE:
                     return
                 await self._reply_ephemeral(interaction, build_help_text(locale=locale))
 
+            self._register_dynamic_skill_commands()
+
             @self.tree.error
             async def on_app_command_error(
                 interaction: discord.Interaction,
@@ -278,6 +338,53 @@ if DISCORD_AVAILABLE:
                     command_name,
                     error,
                 )
+
+        def _register_dynamic_skill_commands(self) -> None:
+            workspace = self._channel._workspace
+            if workspace is None:
+                return
+            try:
+                from nanobot.agent.skills import SkillsLoader
+
+                loader = SkillsLoader(
+                    workspace,
+                    disabled_skills=set(self._channel._disabled_skills),
+                )
+                skills = loader.list_skills(filter_unavailable=True)
+            except Exception as e:
+                self._channel.logger.warning("dynamic skill command discovery failed: {}", e)
+                return
+
+            reserved = _reserved_command_names() | {
+                cmd.name for cmd in self.tree.get_commands()
+            }
+            candidates: dict[str, tuple[str, str]] = {}
+            for item in skills:
+                raw_name = item.get("name", "")
+                cmd_name = _sanitize_skill_command_name(raw_name)
+                if not cmd_name or cmd_name in reserved or cmd_name in candidates:
+                    continue
+                description = (item.get("description") or f"Run skill {raw_name}").strip()
+                candidates[cmd_name] = (raw_name, description[:100])
+
+            slots = max(0, MAX_DISCORD_COMMANDS - len(self.tree.get_commands()))
+            for cmd_name in sorted(candidates)[:slots]:
+                raw_name, description = candidates[cmd_name]
+                try:
+                    def _make_handler(target_skill: str) -> Any:
+                        async def _skill_handler(interaction: discord.Interaction) -> None:
+                            await self._forward_slash_command(interaction, f"/{target_skill}")
+                        return _skill_handler
+
+                    self.tree.add_command(
+                        app_commands.Command(
+                            name=cmd_name,
+                            description=description,
+                            callback=_make_handler(raw_name),
+                        )
+                    )
+                except Exception as e:
+                    self._channel.logger.warning("skipping dynamic skill command /{}: {}", cmd_name, e)
 
         async def send_outbound(self, msg: OutboundMessage) -> None:
             """Send a nanobot outbound message using Discord transport rules."""
@@ -469,12 +576,22 @@ class DiscordChannel(BaseChannel):
         return partial.to_reference(fail_if_not_exists=fail_if_not_exists), mention_settings
 
     def __init__(
-        self, config: Any, bus: MessageBus, *, network: NetworkConfig | None = None,
+        self,
+        config: Any,
+        bus: MessageBus,
+        *,
+        network: NetworkConfig | None = None,
+        workspace: Path | None = None,
+        disabled_skills: set[str] | None = None,
+        config_path: Path | None = None,
     ):
         if isinstance(config, dict):
             config = DiscordConfig.model_validate(config)
         super().__init__(config, bus, network=network)
         self.config: DiscordConfig = config
+        self._workspace: Path | None = workspace
+        self._disabled_skills: set[str] = set(disabled_skills or ())
+        self._config_path: Path | None = config_path
         self._proxy = self.network.resolve_proxy(self.config.use_proxy)
         self._client: DiscordBotClient | None = None
         self._typing_tasks: dict[str, asyncio.Task[None]] = {}
@@ -485,6 +602,36 @@ class DiscordChannel(BaseChannel):
         self._inbound_tasks: set[asyncio.Task[Any]] = set()
         self._stream_bufs: dict[str, _StreamBuf] = {}
         self._known_channels: dict[str, Any] = {}
+
+    def _model_preset_names(self) -> list[str]:
+        """Read preset names from the active config file so WebUI edits stay live."""
+        from nanobot.agent.model_presets import configured_model_presets
+        from nanobot.config.loader import load_config
+
+        try:
+            names = set(configured_model_presets(load_config(self._config_path)))
+        except Exception as e:
+            self.logger.warning("model preset catalog unavailable: {}", e)
+            return []
+        names.add("default")
+        return ["default", *sorted(name for name in names if name != "default")]
+
+    async def transcribe_audio(self, file_path: str | Path) -> str:
+        """Transcribe audio using this instance's config file when available."""
+        if self._config_path is None:
+            return await super().transcribe_audio(file_path)
+        try:
+            from nanobot.audio.transcription import (
+                resolve_transcription_config,
+                transcribe_audio_file,
+            )
+            from nanobot.config.loader import load_config
+
+            cfg = load_config(self._config_path)
+            return await transcribe_audio_file(file_path, resolve_transcription_config(cfg))
+        except Exception:
+            self.logger.exception("Audio transcription failed")
+            return ""
 
     def _remember_channel(self, channel: Any) -> None:
         self._known_channels[self._channel_key(channel)] = channel
@@ -671,8 +818,12 @@ class DiscordChannel(BaseChannel):
         if not self._should_accept_inbound(message, sender_id, content):
             return
 
-        media_paths, attachment_markers = await self._download_attachments(message.attachments)
-        full_content = self._compose_inbound_content(content, attachment_markers)
+        if message.guild is None and not self.is_allowed(sender_id):
+            media_paths, attachment_markers = [], []
+        else:
+            media_paths, attachment_markers = await self._download_attachments(message.attachments)
+        quoted = self._build_quoted_context(message)
+        full_content = self._compose_inbound_content(content, attachment_markers, quoted)
         metadata = self._build_inbound_metadata(message)
         parent_channel_id = self._channel_parent_key(message.channel)
         session_key = None
@@ -808,19 +959,65 @@ class DiscordChannel(BaseChannel):
                 file_path = media_dir / f"{attachment.id}_{safe_name}"
                 await attachment.save(file_path)
                 media_paths.append(str(file_path))
-                markers.append(f"[attachment: {file_path.name}]")
+                markers.append(await self._describe_attachment(attachment, file_path))
             except Exception as e:
                 self.logger.warning("Failed to download attachment: {}", e)
                 markers.append(f"[attachment: {filename} - download failed]")
 
         return media_paths, markers
 
+    async def _describe_attachment(self, attachment: discord.Attachment, file_path: Path) -> str:
+        """Transcribe audio attachments best-effort; fall back to plain file marker."""
+        if not self._is_audio_attachment(attachment):
+            return f"[attachment: {file_path.name}]"
+        try:
+            transcription = (await self.transcribe_audio(file_path)).strip()
+        except Exception as e:
+            self.logger.warning("Failed to transcribe {}: {}", file_path.name, e)
+            return f"[attachment: {file_path.name}]"
+        if not transcription:
+            return f"[attachment: {file_path.name}]"
+        self.logger.info("Transcribed {}: {}...", file_path.name, transcription[:50])
+        return f"[transcription: {transcription}]"
+
     @staticmethod
-    def _compose_inbound_content(content: str, attachment_markers: list[str]) -> str:
-        """Combine message text with attachment markers."""
-        content_parts = [content] if content else []
+    def _is_audio_attachment(attachment: discord.Attachment) -> bool:
+        content_type = (getattr(attachment, "content_type", None) or "").lower()
+        if content_type:
+            return content_type.startswith("audio/")
+        suffix = Path(getattr(attachment, "filename", "") or "").suffix.lower()
+        return suffix in AUDIO_EXTENSIONS
+
+    @staticmethod
+    def _compose_inbound_content(
+        content: str,
+        attachment_markers: list[str],
+        quoted: str | None = None,
+    ) -> str:
+        """Combine quoted context, message text, and attachment markers in order."""
+        content_parts = [quoted] if quoted else []
+        if content:
+            content_parts.append(content)
         content_parts.extend(attachment_markers)
         return "\n".join(part for part in content_parts if part) or "[empty message]"
+
+    @staticmethod
+    def _build_quoted_context(message: discord.Message) -> str | None:
+        """Extract replied-to message text, degrading to None when unavailable."""
+        reference = getattr(message, "reference", None)
+        if reference is None:
+            return None
+        referenced = getattr(reference, "resolved", None) or getattr(
+            reference, "cached_message", None
+        )
+        text = (getattr(referenced, "content", None) or "").strip()
+        if not text:
+            return None
+        author = getattr(referenced, "author", None)
+        name = getattr(author, "display_name", None) or getattr(author, "name", None) or "unknown"
+        if len(text) > QUOTED_CONTEXT_LIMIT:
+            text = text[:QUOTED_CONTEXT_LIMIT] + "..."
+        return f"[replying to {name}: {text}]"
 
     @staticmethod
     def _is_system_message(message: discord.Message) -> bool:
@@ -843,31 +1040,81 @@ class DiscordChannel(BaseChannel):
         }
 
     def _should_respond_in_group(self, message: discord.Message, content: str) -> bool:
+        bot_user_id = self._resolve_bot_user_id()
+
         if self.config.group_policy == "open":
+            if bot_user_id is None:
+                return True
+            if self._addresses_other_bot_only(message, content, bot_user_id):
+                self.logger.debug(
+                    "message in {} ignored (targets another bot)", message.channel.id
+                )
+                return False
             return True
 
         if self.config.group_policy == "mention":
-            bot_user_id = self._bot_user_id
-            if bot_user_id is None and self._client and self._client.user:
-                bot_user_id = str(self._client.user.id)
             if bot_user_id is None:
                 self.logger.debug(
                     "message in {} ignored (bot identity unavailable)", message.channel.id
                 )
                 return False
 
-            if any(str(user.id) == bot_user_id for user in message.mentions):
-                return True
-            if bot_user_id in {str(user_id) for user_id in getattr(message, "raw_mentions", [])}:
-                return True
-            if f"<@{bot_user_id}>" in content or f"<@!{bot_user_id}>" in content:
-                return True
-            if self._references_bot_message(message, bot_user_id):
+            if self._addresses_bot(message, content, bot_user_id):
                 return True
 
             self.logger.debug("message in {} ignored (bot not mentioned)", message.channel.id)
             return False
 
+        return True
+
+    def _resolve_bot_user_id(self) -> str | None:
+        if self._bot_user_id is not None:
+            return self._bot_user_id
+        if self._client and self._client.user:
+            return str(self._client.user.id)
+        return None
+
+    def _addresses_bot(
+        self, message: discord.Message, content: str, bot_user_id: str
+    ) -> bool:
+        if any(
+            str(user.id) == bot_user_id for user in getattr(message, "mentions", []) or []
+        ):
+            return True
+        if bot_user_id in {
+            str(user_id) for user_id in getattr(message, "raw_mentions", [])
+        }:
+            return True
+        if f"<@{bot_user_id}>" in content or f"<@!{bot_user_id}>" in content:
+            return True
+        return self._references_bot_message(message, bot_user_id)
+
+    def _addresses_other_bot_only(
+        self, message: discord.Message, content: str, bot_user_id: str
+    ) -> bool:
+        """Return True when a human explicitly @s another bot without mentioning this one.
+
+        In an open channel, an explicit human bot mention overrides replying to an
+        older message from this bot. Bot-authored messages remain eligible for
+        deliberate multi-agent communication.
+        """
+        if getattr(message.author, "bot", False):
+            return False
+        mentioned_bots = [
+            user
+            for user in getattr(message, "mentions", []) or []
+            if getattr(user, "bot", False)
+        ]
+        if not mentioned_bots:
+            return False
+        if any(str(user.id) == bot_user_id for user in mentioned_bots):
+            return False
+        if bot_user_id in {
+            str(user_id) for user_id in getattr(message, "raw_mentions", [])
+        }:
+            return False
+        if f"<@{bot_user_id}>" in content or f"<@!{bot_user_id}>" in content:
+            return False
         return True
 
     @staticmethod

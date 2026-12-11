@@ -198,6 +198,10 @@ class CommandRouter:
         result = line("invalid.command", command=entered) if accepts_args else line("invalid.args", command=canonical)
         return command_reply(ctx.msg, canonical, result)
 
+    def registered_command_names(self) -> set[str]:
+        """Return canonical bare command names (without leading slash) registered on this router."""
+        return {name.lstrip("/") for name in self._registered_commands()}
+
     def _registered_commands(self) -> dict[str, str]:
         commands = [*self._priority, *self._exact]
         commands.extend(pfx.rstrip() for pfx, _ in self._prefix)
