@@ -218,6 +218,11 @@ class AgentDefaults(Base):
         validation_alias=AliasChoices("toolHintMaxLength"),
         serialization_alias="toolHintMaxLength",
     )
+    tool_hint_allow: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("toolHintAllow", "tool_hint_allow"),
+        serialization_alias="toolHintAllow",
+    )
     reasoning_effort: str | None = None  # low / medium / high / xhigh / max / adaptive / none — LLM thinking effort; None preserves the provider default
     api: ModelAPIConfig | None = None
     timezone: str = "UTC"  # Effective IANA timezone, e.g. "Asia/Shanghai"

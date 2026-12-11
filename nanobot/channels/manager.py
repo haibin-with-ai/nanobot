@@ -194,7 +194,7 @@ class ChannelManager:
         )
 
     def _apply_channel_settings(self, config: Config, paths: frozenset[str]) -> frozenset[str]:
-        return self._settings_store.apply_config(config, paths & {"agents.defaults.tool_hint_max_length"})
+        return self._settings_store.apply_config(config, paths & {"agents.defaults.tool_hint_max_length", "agents.defaults.tool_hint_allow"})
 
     def _channel_section(
         self,

@@ -34,7 +34,42 @@ _PATH_IN_CMD_RE = re.compile(
 ToolFormat = tuple[list[str], str, bool, bool]
 
 
-def format_tool_event_hints(events: list[dict[str, Any]], max_length: int = 40) -> str:
+def normalize_tool_name(name: str) -> str:
+    """Fold a tool name to a comparison token: lowercase, separators unified."""
+    return name.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def build_tool_hint_allow(entries: object) -> frozenset[str]:
+    """Normalize a raw allow-list into a comparison set. Empty means allow all."""
+    if not entries or not isinstance(entries, (list, tuple, set, frozenset)):
+        return frozenset()
+    items = cast(list[object] | tuple[object, ...] | set[object] | frozenset[object], entries)
+    return frozenset(
+        normalize_tool_name(e) for e in items if isinstance(e, str) and e.strip()
+    )
+
+
+def tool_hint_allowed(name: object, allow: frozenset[str]) -> bool:
+    """Whether *name* may emit a hint. Empty *allow* permits every tool.
+
+    Matching is separator-insensitive with prefix aliasing so ``read`` covers
+    ``read_file`` and ``web-search`` covers ``web_search``.
+    """
+    if not allow:
+        return True
+    if not isinstance(name, str) or not name:
+        return False
+    token = normalize_tool_name(name)
+    if token in allow:
+        return True
+    return any(token.startswith(f"{entry}_") for entry in allow)
+
+
+def format_tool_event_hints(
+    events: list[dict[str, Any]],
+    max_length: int = 40,
+    allow: object = None,
+) -> str:
     """Render structured tool starts for channels that choose plain-text hints."""
     calls = [
         ToolCallRequest(
@@ -44,13 +79,19 @@ def format_tool_event_hints(events: list[dict[str, Any]], max_length: int = 40) 
         )
         for event in events if event.get("phase") == "start"
     ]
-    return strip_think(format_tool_hints(calls, max_length=max_length))
+    return strip_think(format_tool_hints(calls, max_length=max_length, allow=allow))
 
 
-def format_tool_hints(tool_calls: list[ToolCallRequest], max_length: int = 40) -> str:
+def format_tool_hints(
+    tool_calls: list[ToolCallRequest],
+    max_length: int = 40,
+    allow: object = None,
+) -> str:
     """Format tool calls as concise hints with smart abbreviation."""
     if not tool_calls:
         return ""
+
+    allow_set = build_tool_hint_allow(allow)
 
     formatted: list[str] = []
     for tc in tool_calls:
@@ -58,6 +99,8 @@ def format_tool_hints(tool_calls: list[ToolCallRequest], max_length: int = 40) -
         if not isinstance(name, str) or not name:
             # Degenerate/malformed tool call (e.g. a model emits name=None);
             # skip it instead of raising AttributeError on the whole turn.
+            continue
+        if not tool_hint_allowed(name, allow_set):
             continue
         fmt = _TOOL_FORMATS.get(name)
         if fmt:

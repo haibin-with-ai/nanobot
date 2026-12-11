@@ -38,6 +38,20 @@ if DISCORD_AVAILABLE:
 
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 MAX_MESSAGE_LEN = 2000  # Discord message character limit
+
+# Discord renders lines starting with "-# " as muted subtext so tool-call
+# breadcrumbs stay visually subordinate to normal assistant replies.
+DISCORD_SUBTEXT_PREFIX = "-# "
+
+
+def _tool_hint_as_subtext(content: str) -> str:
+    """Prefix each non-empty tool-hint line with Discord's subtext marker."""
+    lines = [ln.rstrip() for ln in content.splitlines()] or [content]
+    rendered = [
+        f"{DISCORD_SUBTEXT_PREFIX}{ln.lstrip()}" if ln.strip() else ""
+        for ln in lines
+    ]
+    return "\n".join(rendered).strip()
 TYPING_INTERVAL_S = 8
 
 
@@ -300,6 +314,14 @@ if DISCORD_AVAILABLE:
                 reply_to,
                 fail_if_not_exists=msg.reply_to is not None,
             )
+            content = msg.content or ""
+            event = msg.event
+            if isinstance(event, ProgressEvent) and event.tool_hint:
+                if not content.strip() and not msg.media:
+                    return
+                if content.strip():
+                    content = _tool_hint_as_subtext(content)
+
             sent_media = False
             failed_media: list[str] = []
 
@@ -315,7 +337,7 @@ if DISCORD_AVAILABLE:
                     failed_media.append(Path(media_path).name)
 
             for index, chunk in enumerate(
-                self._build_chunks(msg.content or "", failed_media, sent_media)
+                self._build_chunks(content, failed_media, sent_media)
             ):
                 kwargs: dict[str, Any] = {"content": chunk}
                 if index == 0 and reference is not None and not sent_media:

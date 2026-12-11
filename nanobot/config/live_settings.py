@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from operator import attrgetter
 from threading import Lock
+from typing import cast
 
 from nanobot.config.schema import AgentDefaults, Config
 
@@ -17,6 +18,7 @@ class SettingsSnapshot:
     tool_hint_max_length: int
     dream_model_preset: str | None
     restart_mode: str
+    tool_hint_allow: tuple[str, ...] = ()
 
 
 # These paths are also the acknowledgement keys reported to the settings coordinator.
@@ -26,6 +28,7 @@ _FIELDS = {
     "agents.defaults.provider_retry_mode": "provider_retry_mode",
     "agents.defaults.session_ttl_minutes": "session_ttl_minutes",
     "agents.defaults.tool_hint_max_length": "tool_hint_max_length",
+    "agents.defaults.tool_hint_allow": "tool_hint_allow",
     "agents.defaults.dream.model_override": "dream_model_preset",
     "gateway.restart_mode": "restart_mode",
 }
@@ -46,6 +49,7 @@ class SettingsStore:
             provider_retry_mode=settings.provider_retry_mode,
             session_ttl_minutes=settings.session_ttl_minutes,
             tool_hint_max_length=settings.tool_hint_max_length,
+            tool_hint_allow=tuple(settings.tool_hint_allow),
             dream_model_preset=settings.dream.model_override,
             restart_mode=restart_mode,
         ))
@@ -54,7 +58,7 @@ class SettingsStore:
     def current(self) -> SettingsSnapshot:
         return self._current
 
-    def update(self, **changes: int | str | None) -> None:
+    def update(self, **changes: int | str | tuple[str, ...] | None) -> None:
         with self._writer:
             self._current = replace(self._current, **changes)
 
@@ -62,5 +66,9 @@ class SettingsStore:
         """Merge just the persisted changes so unrelated runtime overrides survive."""
         selected = paths.intersection(_FIELDS)
         if selected:
-            self.update(**{_FIELDS[path]: attrgetter(path)(config) for path in selected})
+            updates: dict[str, int | str | tuple[str, ...] | None] = {}
+            for path in selected:
+                val = attrgetter(path)(config)
+                updates[_FIELDS[path]] = tuple(cast(list[str], val)) if isinstance(val, list) else val
+            self.update(**updates)
         return selected

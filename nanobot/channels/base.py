@@ -157,6 +157,11 @@ class BaseChannel(ABC):
         """Read the current hint limit when projecting structured tool activity."""
         return self._settings_store.current.tool_hint_max_length if self._settings_store is not None else 40
 
+    @property
+    def tool_hint_allow(self) -> tuple[str, ...]:
+        """Read the current tool-hint whitelist when projecting structured tool activity."""
+        return self._settings_store.current.tool_hint_allow if self._settings_store is not None else ()
+
     def prepare_tool_events(self, msg: OutboundMessage) -> OutboundMessage:
         """Project tool activity once before delivery; override for native UI.
 
@@ -166,7 +171,9 @@ class BaseChannel(ABC):
         event = msg.event
         if isinstance(event, ProgressEvent) and event.tool_hint and event.tool_events:
             return replace(msg, content=format_tool_event_hints(
-                event.tool_events, max_length=self.tool_hint_max_length,
+                event.tool_events,
+                max_length=self.tool_hint_max_length,
+                allow=self.tool_hint_allow,
             ))
         return msg
 
