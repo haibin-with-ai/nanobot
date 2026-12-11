@@ -46,6 +46,7 @@ class InboundMessage:
     require_existing_session: bool = False
     input_role: Literal["user", "system"] | None = None
     session_generation: str | None = None  # Trusted identity assigned at session admission
+    _raw_ledger_recorded: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         raw = self.metadata.get("message_id")
@@ -64,6 +65,15 @@ class InboundMessage:
         if self.input_role is not None:
             return self.input_role == "user"
         return self.channel != "system"
+
+    @property
+    def raw_ledger_recorded(self) -> bool:
+        """Whether this message instance was already persisted to the raw ledger."""
+        return self._raw_ledger_recorded
+
+    def mark_raw_ledger_recorded(self) -> None:
+        """Mark this message instance as durably recorded without touching metadata."""
+        self._raw_ledger_recorded = True
 
 
 @dataclass

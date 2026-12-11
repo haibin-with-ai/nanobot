@@ -102,6 +102,7 @@ from nanobot.session.model_selection import (
     SESSION_MODEL_KEYS,
     SessionModelPreset,
 )
+from nanobot.session.raw_ledger import RawMessageLedger
 from nanobot.session.recovery import (
     PENDING_FOLLOWUP_ID_KEY,
     RECOVERY_INBOUND_METADATA_KEY,
@@ -327,6 +328,7 @@ class AgentLoop:
         self._hook_factories: list[AgentTurnHookFactory] = hook_factories or []
 
         self.sessions = session_manager
+        self.raw_ledger = RawMessageLedger(self.workspace)
         # One file-read/write tracker per logical session. The tool registry is
         # shared by this loop, so tools resolve the active state via contextvars.
         self._file_state_store = FileStateStore(max_sessions=SESSION_CACHE_MAX_SIZE)
@@ -1353,6 +1355,33 @@ class AgentLoop:
         finally:
             await self.aclose()
 
+    @staticmethod
+    def _raw_ledger_error_message(msg: InboundMessage) -> OutboundMessage:
+        return OutboundMessage(
+            channel=msg.channel,
+            chat_id=msg.chat_id,
+            content="原始消息未归档，请重试。",
+            metadata=dict(msg.metadata or {}),
+        )
+
+    async def _record_raw_user_message(
+        self,
+        msg: InboundMessage,
+        *,
+        publish_error: bool = True,
+    ) -> bool:
+        """Persist a human channel message before any command or agent work."""
+        if not self.raw_ledger.should_record(msg):
+            return True
+        try:
+            self.raw_ledger.append(msg)
+        except (OSError, TypeError, ValueError):
+            logger.exception("Could not archive raw user message")
+            if publish_error:
+                await self.bus.publish_outbound(self._raw_ledger_error_message(msg))
+            return False
+        return True
+
     async def _dispatch_inbound(self, msg: InboundMessage) -> None:
         raw = command_text(msg)
         key = msg.session_key
@@ -1363,6 +1392,8 @@ class AgentLoop:
             msg.require_existing_session
             and await self.sessions.state.read_metadata(key) is None
         ):
+            return
+        if not await self._record_raw_user_message(msg):
             return
         if msg.is_user_input:
             await self.runtime_event_publisher.user_input_accepted(msg, key)
@@ -2513,6 +2544,7 @@ class AgentLoop:
         on_runtime_admitted: Callable[[LLMRuntime], Awaitable[None]] | None = None,
         attributes: Mapping[str, Any] | None = None,
         _session_policy: SessionPolicy | None = None,
+        record_raw_message: bool = True,
     ) -> OutboundMessage | None:
         """Process an external message directly and return the outbound payload.
 
@@ -2525,6 +2557,8 @@ class AgentLoop:
             channel=channel, sender_id=sender_id, chat_id=chat_id,
             content=content, media=media or [],
         )
+        if record_raw_message and not await self._record_raw_user_message(msg, publish_error=False):
+            return self._raw_ledger_error_message(msg)
         # Share the dispatch lock so direct calls serialize with bus turns.
         lock = self._get_session_lock(session_key)
         with self.bus.admission.activity():

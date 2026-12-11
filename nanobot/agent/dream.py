@@ -42,6 +42,7 @@ async def run_dream(loop: AgentLoop, *, commit_prefix: str) -> DreamResult:
                     tools=store.build_dream_tools(),
                     on_progress=silent,
                     runtime=loop.dream_runtime(),
+                    record_raw_message=False,
                 )
                 if MemoryStore.dream_run_completed(response):
                     store.set_last_dream_cursor(last_cursor)

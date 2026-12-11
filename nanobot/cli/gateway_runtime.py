@@ -710,6 +710,7 @@ def _run_claimed_gateway(
                     channel=channel,
                     chat_id=chat_id,
                     on_progress=_silent,
+                    record_raw_message=False,
                 )
             finally:
                 if isinstance(message_tool, MessageTool) and suppress_token is not None:
