@@ -102,9 +102,12 @@ async def test_model_command_listing_switching_and_session_isolation(tmp_path) -
     assert loop.model == "base-model"
 
     await loop.process_direct("/new", session_key="cli:direct")
-    assert _saved_model_preset(loop) == "fast"
+    # Fork divergence (vs upstream #4866): /new performs a full reset and clears session model overrides.
+    assert _saved_model_preset(loop) is None
     status = await loop.process_direct("/status", session_key="cli:direct")
-    assert status is not None and "openai/gpt-4.1" in message_text(status)
+    assert status is not None and "base-model" in message_text(status)
+    # Re-apply fast so the downstream isolation checks below still exercise session isolation.
+    await cmd_model(_ctx(loop, "/model fast", args="fast"))
 
     other = InboundMessage(channel="cli", sender_id="user", chat_id="other", content="/model")
     other_out = await cmd_model(

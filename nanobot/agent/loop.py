@@ -8,7 +8,7 @@ import weakref
 from collections.abc import Coroutine, Iterable, Mapping
 from contextlib import AbstractContextManager, AsyncExitStack, ExitStack, nullcontext, suppress
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum, auto
 from functools import partial
@@ -1382,6 +1382,18 @@ class AgentLoop:
             return False
         return True
 
+    @staticmethod
+    def _split_new_prefix(raw: str) -> str | None:
+        """Return remainder text when *raw* starts with a `/new` token plus content."""
+        first_line, _, rest_lines = raw.partition("\n")
+        head_parts = first_line.strip().split(None, 1)
+        if not head_parts or head_parts[0].lower() != "/new":
+            return None
+        inline_rest = head_parts[1].strip() if len(head_parts) > 1 else ""
+        tail_rest = rest_lines.strip()
+        remainder = "\n".join(part for part in (inline_rest, tail_rest) if part).strip()
+        return remainder or None
+
     async def _dispatch_inbound(self, msg: InboundMessage) -> None:
         raw = command_text(msg)
         key = msg.session_key
@@ -1395,6 +1407,15 @@ class AgentLoop:
             return
         if not await self._record_raw_user_message(msg):
             return
+        if msg.channel != "system":
+            new_remainder = self._split_new_prefix(raw)
+            if new_remainder is not None:
+                await self._dispatch_command_inline(msg, "/new", self.commands.dispatch)
+                was_recorded = msg.raw_ledger_recorded
+                msg = replace(msg, content=new_remainder)
+                if was_recorded:
+                    msg.mark_raw_ledger_recorded()
+                raw = command_text(msg)
         if msg.is_user_input:
             await self.runtime_event_publisher.user_input_accepted(msg, key)
         if msg.channel != "system" and self.commands.is_priority(raw):

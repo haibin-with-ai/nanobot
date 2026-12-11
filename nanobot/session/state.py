@@ -23,6 +23,7 @@ from nanobot.session.manager import (
     SessionPolicy,
     fork_session,
 )
+from nanobot.session.model_selection import SESSION_MODEL_KEYS
 from nanobot.session.snapshot_capacity import snapshot_capacity
 from nanobot.session.sqlite_store import SessionConflictError, SqliteSessionStore
 from nanobot.session.types import PARENT_SESSION_KEY, SessionTypes
@@ -1419,7 +1420,8 @@ class SessionState:
                 if old is not None:
                     session.policy = old.policy
                     session.metadata = deepcopy(old.metadata)
-                for name in GENERATION_HISTORY_KEYS | self._generation_exclusions | {"_last_summary"}:
+                # A session model override belongs to the conversation that chose it.
+                for name in GENERATION_HISTORY_KEYS | self._generation_exclusions | {"_last_summary", *SESSION_MODEL_KEYS}:
                     session.metadata.pop(name, None)
                 if session.policy.persist:
                     self._store.delete(key, preserve_archive=True)
