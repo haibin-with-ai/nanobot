@@ -59,6 +59,8 @@ async def run_dream(loop: AgentLoop, *, commit_prefix: str) -> DreamResult:
                     result.commit_sha = store.git.auto_commit(
                         MemoryStore.build_dream_commit_message(commit_prefix, diff),
                     )
+                    if result.commit_sha:
+                        store.git.sync_and_push()
                 store.compact_history()
             except Exception as exc:
                 failure = f"Memory finalization failed: {exc}"

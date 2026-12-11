@@ -28,7 +28,13 @@ from nanobot.providers.conversation_state import ProviderConversationStateContro
 from nanobot.session.manager import Session, SessionManager
 from nanobot.session.summary import is_summary_checkpoint, session_summary_from_metadata
 from nanobot.utils.cancellation import shield_and_drain
-from nanobot.utils.gitstore import MEMORY_CONTENT_PATHS, MEMORY_WIKI_PATH, GitStore
+from nanobot.utils.gitstore import (
+    MEMORY_CONTENT_PATHS,
+    MEMORY_KB_PATH,
+    MEMORY_WIKI_PATH,
+    GitStore,
+    GitStoreError,
+)
 from nanobot.utils.helpers import (
     atomic_write_lines,
     build_assistant_message,
@@ -53,6 +59,10 @@ if TYPE_CHECKING:
     from nanobot.utils.llm_runtime import LLMRuntime
 
 
+# Below this age a memory line is still fresh; annotating it adds noise.
+_STALE_THRESHOLD_DAYS = 14
+
+
 class MemoryStore:
     """File I/O for the memory journal, resident memory, and on-demand wiki."""
 
@@ -69,6 +79,7 @@ class MemoryStore:
         self.memory_dir = ensure_dir(workspace / "memory")
         self.memory_file = self.memory_dir / "MEMORY.md"
         self.wiki_dir = workspace / MEMORY_WIKI_PATH
+        self.kb_dir = workspace / MEMORY_KB_PATH
         self.history_file = workspace / MEMORY_JOURNAL_PATH
         self.legacy_history_file = self.memory_dir / "HISTORY.md"
         self.soul_file = workspace / "SOUL.md"
@@ -508,7 +519,41 @@ class MemoryStore:
             start_line=pending[0][0].start, end_line=pending[-1][0].stop - 1,
             count=len(pending), since_cursor=since_cursor, last_cursor=last_cursor,
         )
-        return f"{self._dream_template()}\n\n{history_prompt}", last_cursor
+        stale_block = self._render_stale_memory_lines()
+        parts = [self._dream_template(), history_prompt]
+        if stale_block:
+            parts.append(stale_block)
+        return "\n\n".join(parts), last_cursor
+
+    def _render_stale_memory_lines(self) -> str:
+        """Return a compact review hint for MEMORY.md lines untouched past the threshold."""
+        if not self.memory_file.is_file():
+            return ""
+        try:
+            content = self.memory_file.read_text(encoding="utf-8")
+            ages = self._git.line_ages("memory/MEMORY.md")
+        except (OSError, GitStoreError) as exc:
+            logger.warning("line_ages failed for memory/MEMORY.md: {}", exc)
+            return ""
+        if not ages:
+            return ""
+        lines = content.splitlines()
+        if len(lines) != len(ages):
+            logger.debug(
+                "line_ages length mismatch for memory/MEMORY.md (lines={}, ages={}); skipping",
+                len(lines),
+                len(ages),
+            )
+            return ""
+        stale = [
+            f"L{age.line_number} ({age.age_days}d): {line.strip()}"
+            for line, age in zip(lines, ages, strict=True)
+            if line.strip() and age.age_days > _STALE_THRESHOLD_DAYS
+        ]
+        if not stale:
+            return ""
+        header = f"## Stale memory lines (>{_STALE_THRESHOLD_DAYS}d unchanged in memory/MEMORY.md)"
+        return "\n".join([header, *stale])
 
     def dream_content_diff(self) -> str:
         """Structured summary of uncommitted changes to the durable memory files.
@@ -519,7 +564,7 @@ class MemoryStore:
         if not self._git.is_initialized():
             return ""
         return self._git.summarize_working_tree(
-            list(MEMORY_CONTENT_PATHS), directories=[MEMORY_WIKI_PATH],
+            list(MEMORY_CONTENT_PATHS), directories=[MEMORY_WIKI_PATH, MEMORY_KB_PATH],
         )
 
     def build_dream_tools(self) -> ToolRegistry:
@@ -548,14 +593,14 @@ class MemoryStore:
         tools.register(ApplyPatchTool(
             workspace=workspace,
             allowed_dir=skills_dir,
-            extra_write_allowed_dirs=[self.wiki_dir],
+            extra_write_allowed_dirs=[self.wiki_dir, self.kb_dir],
             extra_write_allowed_files=editable_files,
             file_states=file_states,
         ))
         tools.register(WriteFileTool(
             workspace=workspace,
             allowed_dir=skills_dir,
-            extra_write_allowed_dirs=[self.wiki_dir],
+            extra_write_allowed_dirs=[self.wiki_dir, self.kb_dir],
             extra_write_allowed_files=editable_files,
             file_states=file_states,
         ))
@@ -714,6 +759,33 @@ class MemoryArchiver:
         self._build_messages = build_messages
         self._get_tool_definitions = get_tool_definitions
         self._resolve_prompt_context = resolve_prompt_context
+        self._archive_prompt_oversize_logged = False
+
+    @property
+    def archive_prompt_file(self) -> Path:
+        return workspace_prompt_file(self.store.workspace, "consolidator_archive")
+
+    def _archive_template(self, archive_count: int) -> str:
+        """Workspace override for the archive prompt, mirroring Dream's hook."""
+        text, original_chars = load_workspace_prompt_override(self.archive_prompt_file)
+        if text is not None:
+            if (
+                original_chars > WORKSPACE_PROMPT_MAX_CHARS
+                and not self._archive_prompt_oversize_logged
+            ):
+                self._archive_prompt_oversize_logged = True
+                logger.warning(
+                    "Workspace consolidator archive prompt {} exceeds {} chars ({}); truncated",
+                    self.archive_prompt_file,
+                    WORKSPACE_PROMPT_MAX_CHARS,
+                    original_chars,
+                )
+            return text
+        return render_template(
+            "agent/consolidator_archive.md",
+            strip=True,
+            archive_count=archive_count,
+        )
 
     async def archive(
         self,
@@ -734,11 +806,7 @@ class MemoryArchiver:
         if not source_messages:
             return None
 
-        prompt = render_template(
-            "agent/consolidator_archive.md",
-            strip=True,
-            archive_count=len(source_messages),
-        )
+        prompt = self._archive_template(len(source_messages))
         prompt_message = {"role": "user", "content": prompt}
         provider_context = None
         state_controller: ProviderConversationStateController | None = None

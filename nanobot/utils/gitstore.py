@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import io
+import re
 import stat
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +24,10 @@ if TYPE_CHECKING:
 _WORKING_TREE_DIFF_MAX_CHARS = 6000
 MEMORY_CONTENT_PATHS = ("SOUL.md", "USER.md", "memory/MEMORY.md")
 MEMORY_WIKI_PATH = "memory/wiki"
+MEMORY_KB_PATH = "memory/kb"
+_BLAME_TIMEOUT_SECONDS = 30
+_PUSH_TIMEOUT_SECONDS = 30
+_BLAME_HEADER_RE = re.compile(r"^([0-9a-fA-F]{40}) ([0-9]+) ([0-9]+)(?: ([0-9]+))?$")
 
 
 class GitStoreError(RuntimeError):
@@ -35,6 +41,43 @@ class GitStoreDirtyError(GitStoreError):
         self.path = path
         super().__init__(f"Memory has uncommitted changes in `{path}`." if path is not None
                          else "The memory repository has staged changes.")
+
+
+@dataclass(frozen=True)
+class LineAge:
+    """Last-modified metadata for one file line from git blame."""
+
+    line_number: int
+    timestamp: int
+    age_days: int
+
+
+def _parse_blame_porcelain(stdout: str) -> list[int]:
+    """Extract one committer-time per source line from `git blame --porcelain`."""
+    times: dict[str, int] = {}
+    ages: list[int] = []
+    current: str | None = None
+    line_number = 0
+    line = ""
+    try:
+        for line_number, line in enumerate(stdout.splitlines(), start=1):
+            header = _BLAME_HEADER_RE.fullmatch(line)
+            if header:
+                current = header.group(1)
+            elif line.startswith("committer-time "):
+                if current is None:
+                    raise ValueError("committer-time appeared before a record header")
+                times[current] = int(line.removeprefix("committer-time "))
+            elif line.startswith("\t"):
+                if current is None or current not in times:
+                    raise ValueError("source line has no matching committer-time")
+                ages.append(times[current])
+    except (ValueError, OverflowError) as exc:
+        context = line[:160] if line else "<empty output>"
+        raise GitStoreError(
+            f"Invalid git blame porcelain at line {line_number}: {context!r}"
+        ) from exc
+    return ages
 
 
 @dataclass
@@ -78,7 +121,7 @@ class GitStore:
         return cls(
             workspace,
             tracked_files=list(MEMORY_CONTENT_PATHS),
-            tracked_dirs=[MEMORY_WIKI_PATH],
+            tracked_dirs=[MEMORY_WIKI_PATH, MEMORY_KB_PATH],
             tracked_state_files=(DREAM_CURSOR_PATH.as_posix(),),
         )
 
@@ -663,6 +706,117 @@ class GitStore:
             raise
         except Exception as exc:
             raise GitStoreError(f"Git revert failed for {commit}") from exc
+
+    def line_ages(self, file_path: str) -> list[LineAge]:
+        """Return per-line commit age for *file_path* via native `git blame --porcelain`."""
+        if not self.is_initialized():
+            return []
+        target = self._workspace / file_path
+        if not target.is_file():
+            return []
+        try:
+            result = subprocess.run(
+                ["git", "blame", "--porcelain", "HEAD", "--", file_path],
+                cwd=self._workspace,
+                capture_output=True,
+                text=True,
+                timeout=_BLAME_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise GitStoreError(
+                f"Git line annotation timed out for {file_path} after "
+                f"{_BLAME_TIMEOUT_SECONDS} seconds"
+            ) from exc
+        except OSError as exc:
+            raise GitStoreError(f"Git line annotation failed for {file_path}") from exc
+        if result.returncode != 0:
+            # Untracked file or empty repo: return empty list rather than crashing Dream.
+            stderr = result.stderr.strip().lower()
+            if "no such path" in stderr or "not in head" in stderr or "bad revision" in stderr:
+                return []
+            raise GitStoreError(f"Git line annotation failed for {file_path}: {result.stderr.strip()}")
+        timestamps = _parse_blame_porcelain(result.stdout)
+        now = int(time.time())
+        return [
+            LineAge(line_number=i, timestamp=ts, age_days=max(0, (now - ts) // 86400))
+            for i, ts in enumerate(timestamps, start=1)
+        ]
+
+    def push(self) -> bool:
+        """Push the current branch to its configured remote without forcing."""
+        if not self.is_initialized() or not self._has_remote():
+            return False
+        try:
+            result = subprocess.run(
+                ["git", "push"],
+                cwd=self._workspace,
+                capture_output=True,
+                text=True,
+                timeout=_PUSH_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("Git push timed out after {}s", _PUSH_TIMEOUT_SECONDS)
+            return False
+        except OSError as exc:
+            logger.warning("Git push failed to start: {}", exc)
+            return False
+        if result.returncode != 0:
+            logger.warning("Git push failed: {}", result.stderr.strip())
+            return False
+        logger.debug("Git push succeeded")
+        return True
+
+    def sync_and_push(self) -> bool:
+        """Rebase onto upstream with --autostash, then push without forcing."""
+        if not self.is_initialized() or not self._has_remote():
+            return False
+        try:
+            sync = subprocess.run(
+                ["git", "pull", "--rebase", "--autostash"],
+                cwd=self._workspace,
+                capture_output=True,
+                text=True,
+                timeout=_PUSH_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("Git sync timed out after {}s", _PUSH_TIMEOUT_SECONDS)
+            self._abort_rebase()
+            return False
+        except OSError as exc:
+            logger.warning("Git sync failed to start: {}", exc)
+            return False
+        if sync.returncode != 0:
+            self._abort_rebase()
+            logger.warning("Git sync failed: {}", sync.stderr.strip())
+            return False
+        return self.push()
+
+    def _abort_rebase(self) -> None:
+        """Abort an in-progress rebase, if any."""
+        try:
+            subprocess.run(
+                ["git", "rebase", "--abort"],
+                cwd=self._workspace,
+                capture_output=True,
+                text=True,
+                timeout=_PUSH_TIMEOUT_SECONDS,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            logger.warning("Git rebase abort failed; inspect {}", self._workspace)
+
+    def _has_remote(self) -> bool:
+        """True if the repo has at least one configured remote."""
+        try:
+            result = subprocess.run(
+                ["git", "remote"],
+                cwd=self._workspace,
+                capture_output=True,
+                text=True,
+                timeout=_BLAME_TIMEOUT_SECONDS,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+        return result.returncode == 0 and bool(result.stdout.strip())
 
     @staticmethod
     def _read_blob_from_tree(
